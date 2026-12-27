@@ -51,7 +51,7 @@ Swift Package Manager:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/RedHiwiK/hiwikinsight-ios", from: "0.3.0"),
+    .package(url: "https://github.com/RedHiwiK/hiwikinsight-ios", from: "0.4.1"),
 ]
 ```
 
@@ -108,7 +108,7 @@ NavigationStack { SettingsView() }
 - `app.installed`, `app.acquired`, `app.updated`
 - `session.started` / `session.ended` (a new session starts after more than 5 minutes in the background)
 - Batch context: app version and build, OS and version, device model, locale, language, region,
-  App Store storefront, environment (`production` / `sandbox` / `xcode`), appearance, Dynamic Type size
+  App Store storefront, environment (`production` / `sandbox` / `xcode` / `unknown`), appearance, Dynamic Type size
 
 See [PROTOCOL.md](PROTOCOL.md#built-in-sdk-events) for every built-in event and its params.
 
@@ -144,8 +144,12 @@ HiwiKInsight.start(config)
   app enters the background. Bodies are compressed with raw DEFLATE.
 - `5xx`, `408`, `429` and network errors keep the batch and retry with backoff
   (30 s, 2 min, 10 min, 1 h). Other `4xx` responses drop the batch so bad data cannot block the queue.
-- A Release build that has never obtained an `AppTransaction` holds sending until the environment
-  is known, so TestFlight data does not leak into production.
+- Each Release launch waits up to 10 seconds for StoreKit. Verified transactions supply the channel
+  and original download date. A readable receipt can indicate the channel if StoreKit is unavailable.
+  Without sufficient evidence, the SDK sends `unknown` and retries on later sessions. A cached production
+  value alone never establishes the channel.
+- Queued events keep their version, build and environment across upgrades. Older queue entries without
+  channel evidence are sent as `unknown`. Changing channels preserves the install ID and starts a new session.
 - `await HiwiKInsight.flush()` sends the queue immediately.
 
 ## Requirements

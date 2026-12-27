@@ -14,6 +14,8 @@ struct SessionState: Codable, Equatable {
     /// Time of the most recently recorded event. Used to approximate the session end when the
     /// process is killed in the foreground (crash / force quit).
     var lastActivity: Date?
+    /// A delayed session.ended belongs to the installation channel that started it.
+    var origin: [String: String]?
 }
 
 /// All state and I/O are serialized on this actor.
@@ -33,12 +35,17 @@ actor Engine {
     /// `session.started` is deferred so the app can report the launch source (widget / notification).
     private var pendingSessionStart: (id: String, at: Date)?
     private var pendingSource: String?
+    private var pendingResume: (previous: SessionState, at: Date)?
     /// After the install id is first generated, `app.installed` waits for the AppTransaction result.
     private var pendingInstall = false
-    /// When the environment can only be inferred from the fallback (Release build that has never
-    /// obtained an AppTransaction on this device), hold sending until AppTransaction resolves:
-    /// otherwise a TestFlight build would fall back to `production` and pollute production data.
+    /// Even a build that was already tested can subsequently ship to the App Store.
     private var awaitingEnvironment = false
+    private let environmentScope: String
+    private var retryEnvironment = false
+    private static let originKeys: Set<String> = ["app_version", "build", "env", "env_source"]
+    private var origin: [String: String]? {
+        awaitingEnvironment ? nil : context.filter { Self.originKeys.contains($0.key) }
+    }
     /// A backfill of the original download date is in flight; prevents concurrent requests on repeated foregrounding.
     private var acquisitionInFlight = false
 
@@ -52,11 +59,13 @@ actor Engine {
     // upgrading to the renamed SDK. Do not change them.
     private enum Key {
         static let installID = "hiwik_insight.install_id"
+        static let installPending = "hiwik_insight.install_pending"
         static let session = "hiwik_insight.session"
         static let lastVersion = "hiwik_insight.last_version"
         static let lastSnapshotDay = "hiwik_insight.last_snapshot_day"
-        /// Environment from the most recent AppTransaction; reused when it later cannot be obtained.
+        /// Only a scoped sandbox result may serve as a fallback.
         static let environment = "hiwik_insight.env"
+        static let environmentScope = "hiwik_insight.env_scope"
         /// `app.installed` was sent without an original download date; `app.acquired` is sent later.
         static let acquisitionPending = "hiwik_insight.acquisition_pending"
     }
@@ -75,13 +84,15 @@ actor Engine {
         let defaults = defaultsSuiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
         self.defaults = defaults
         var context = context
-        // The xcode environment is determined at compile time and is never wrong; any other fallback
-        // value is overridden by the most recent AppTransaction result on this device.
-        if context["env"] != "xcode" {
-            if let cached = defaults.string(forKey: Key.environment) {
-                context["env"] = cached
-            } else if context["env"] != nil {
-                awaitingEnvironment = true
+        // Pre-upgrade queue entries and interrupted lookups have no reliable origin.
+        queue.resolvePendingOrigin(["env": "unknown"])
+        let scope = [config.appKey, context["app_version"] ?? "", context["build"] ?? "", context["env"] ?? ""]
+        self.environmentScope = scope.joined(separator: "|")
+        if let fallback = context["env"], fallback != "xcode" {
+            awaitingEnvironment = true
+            if defaults.string(forKey: Key.environmentScope) == environmentScope,
+               defaults.string(forKey: Key.environment) == "sandbox" {
+                context["env"] = "sandbox"
             }
         }
         self.context = context
@@ -89,13 +100,16 @@ actor Engine {
 
         if let id = defaults.string(forKey: Key.installID) {
             installID = id
+            pendingInstall = defaults.bool(forKey: Key.installPending)
         } else {
             installID = UUID().uuidString.lowercased()
             defaults.set(installID, forKey: Key.installID)
+            defaults.set(true, forKey: Key.installPending)
             pendingInstall = true
         }
         if let data = defaults.data(forKey: Key.session),
            var s = try? JSONDecoder().decode(SessionState.self, from: data) {
+            if s.origin == nil { s.origin = ["env": "unknown"] }
             // The previous process ended in the foreground (no did-enter-background notification):
             // mark it as backgrounded at the last activity time, otherwise didBecomeActive would
             // think we are still in the foreground and never start a new session.
@@ -127,6 +141,7 @@ actor Engine {
     func resolveInstall(originalDownload: Date?, status: String? = nil) {
         guard pendingInstall else { return }
         pendingInstall = false
+        defaults.removeObject(forKey: Key.installPending)
         var params: [String: String] = [:]
         if let originalDownload { params["original_download_ts"] = String(originalDownload.millis) }
         if let status { params["at_status"] = status }
@@ -139,23 +154,53 @@ actor Engine {
         }
     }
 
-    /// Environment from AppTransaction: update the context and remember it for when it later cannot
-    /// be obtained. Releases any held sending whether or not it succeeded.
-    func resolveEnvironment(_ env: String?) {
-        if let env {
-            context["env"] = env
-            defaults.set(env, forKey: Key.environment)
+    /// Resolve the launch lookup and any pending acquisition together so a
+    /// foreground notification cannot start a competing lookup.
+    func resolveTransaction(_ result: DeviceInfo.AppTransactionResult) {
+        let verified = result.status == "ok" && ["production", "sandbox", "xcode"].contains(result.env ?? "")
+        if !verified, result.status.contains("unverified"), context["env"] == "production" {
+            context["env"] = "unknown"
         }
+        if verified, result.env == "production", !pendingInstall,
+           defaults.string(forKey: Key.environment) == "sandbox" {
+            defaults.set(true, forKey: Key.acquisitionPending)
+        }
+        resolveEnvironment(verified ? result.env : nil)
+        let date = verified ? result.originalDownload : nil
+        resolveAcquisition(originalDownload: date, status: result.status)
+        resolveInstall(originalDownload: date, status: result.status)
+    }
+
+    func resolveEnvironment(_ env: String?) {
+        guard context["env"] != "xcode" else { return }
+        if let env, ["production", "sandbox", "xcode"].contains(env) {
+            context["env"] = env
+            context["env_source"] = "app_transaction"
+            defaults.set(env, forKey: Key.environment)
+            defaults.set(environmentScope, forKey: Key.environmentScope)
+        }
+        retryEnvironment = context["env_source"] == nil && context["env"] != nil
         guard awaitingEnvironment else { return }
         awaitingEnvironment = false
+        if let origin {
+            let split = splitResumedSessionIfNeeded(origin)
+            queue.resolvePendingOrigin(origin, split: split)
+            if var s = session, s.origin == nil {
+                s.origin = origin
+                setSession(s)
+            }
+        }
         Task { await self.flush() }
     }
 
-    /// Whether the original download date still needs to be backfilled. When this returns true the
-    /// caller must fetch AppTransaction and call `resolveAcquisition`.
+    /// A failed environment lookup needs a retry even on an existing install
+    /// whose original download date was already reported.
     func claimAcquisitionAttempt() -> Bool {
-        guard enabled, !acquisitionInFlight, defaults.bool(forKey: Key.acquisitionPending) else { return false }
+        guard enabled, !acquisitionInFlight, context["env"] != "xcode",
+              !awaitingEnvironment || retryEnvironment,
+              retryEnvironment || defaults.bool(forKey: Key.acquisitionPending) else { return false }
         acquisitionInFlight = true
+        if retryEnvironment { awaitingEnvironment = true }
         return true
     }
 
@@ -187,11 +232,13 @@ actor Engine {
             name: name,
             ts: (date ?? now()).millis,
             session: session?.id,
-            params: Limits.sanitize(params)
+            params: Limits.sanitize(params),
+            origin: name == "session.ended" ? session?.origin : origin
         )
         queue.append(event)
         if var s = session, s.activeSince != nil {
-            s.lastActivity = Date(timeIntervalSince1970: TimeInterval(event.ts) / 1000)
+            let activity = Date(timeIntervalSince1970: TimeInterval(event.ts) / 1000)
+            s.lastActivity = max(activity, s.lastActivity ?? activity)
             setSession(s)
         }
         if config.debugLogging { logger.debug("\(name, privacy: .public) \(params, privacy: .public)") }
@@ -202,12 +249,41 @@ actor Engine {
 
     // MARK: - Sessions
 
+    /// Claim the lookup in the same actor turn that opens the session, even
+    /// when the launch source window is zero and the first event flushes.
+    func activateAndClaimLookup() -> Bool {
+        didBecomeActive() && claimAcquisitionAttempt()
+    }
+
+    /// A quick relaunch may resume a previous session before StoreKit returns.
+    /// Split at the original boundary and move only this launch's pending events.
+    private func splitResumedSessionIfNeeded(_ origin: [String: String]) -> (old: String, new: String)? {
+        defer { pendingResume = nil }
+        guard let (previous, at) = pendingResume, var current = session,
+              current.id == previous.id, previous.origin?["env"] != origin["env"] else { return nil }
+        session = previous
+        endSession(previous, at: previous.lastBackground ?? at)
+        current.id = UUID().uuidString.lowercased()
+        current.startedAt = at
+        current.foregroundSeconds = max(0, current.foregroundSeconds - previous.foregroundSeconds)
+        current.origin = origin
+        setSession(current)
+        record("session.started", ["source": "icon"], at: at)
+        return (previous.id, current.id)
+    }
+
+    private func endSession(_ old: SessionState, at end: Date) {
+        record("session.ended", ["duration_s": String(Int(old.foregroundSeconds.rounded()))], at: end)
+    }
+
     /// Returns true if a new session was started.
     @discardableResult
     func didBecomeActive() -> Bool {
         let t = now()
         if var s = session, s.activeSince == nil, let bg = s.lastBackground,
+           awaitingEnvironment || s.origin?["env"] == context["env"],
            t.timeIntervalSince(bg) < config.sessionTimeout {
+            if awaitingEnvironment, s.origin != nil, pendingResume == nil { pendingResume = (s, t) }
             s.activeSince = t
             s.lastBackground = nil
             setSession(s)
@@ -216,10 +292,11 @@ actor Engine {
         if session?.activeSince != nil { return false }  // Already in the foreground (duplicate notification).
 
         if let old = session {
-            let end = old.lastBackground ?? t
-            record("session.ended", ["duration_s": String(Int(old.foregroundSeconds.rounded()))], at: end)
+            endSession(old, at: old.lastBackground ?? t)
         }
-        let s = SessionState(id: UUID().uuidString.lowercased(), startedAt: t, foregroundSeconds: 0, activeSince: t)
+        if enabled, retryEnvironment { awaitingEnvironment = true }
+        let s = SessionState(id: UUID().uuidString.lowercased(), startedAt: t, foregroundSeconds: 0,
+                             activeSince: t, origin: origin)
         setSession(s)
         pendingSessionStart = (s.id, t)
         pendingSource = nil
@@ -288,10 +365,13 @@ actor Engine {
         flushing = true
         defer { flushing = false }
 
-        while !queue.isEmpty {
-            let events = queue.peek(Limits.batchSize)
+        while enabled, !awaitingEnvironment, !queue.isEmpty {
+            var events = queue.peek(Limits.batchSize)
+            var batchContext = context.filter { !Self.originKeys.contains($0.key) }
+            batchContext.merge(events.first?.origin ?? ["env": "unknown"]) { _, new in new }
+            for i in events.indices { events[i].origin = nil }
             let batch = Batch(app: config.appKey, installID: installID, sentAt: now().millis,
-                              context: context, events: events)
+                              context: batchContext, events: events)
             guard let body = try? JSONEncoder().encode(batch) else {
                 queue.remove(ids: Set(events.map(\.id)))
                 continue

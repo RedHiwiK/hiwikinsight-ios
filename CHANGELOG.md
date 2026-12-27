@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## 0.4.1
+
+- Bound the AppTransaction lookup on every Release launch. Ignore unverified data, retry on later sessions and report uncertain traffic as `unknown`.
+- Preserve the original environment, version and build of queued events. Keep the install ID and separate sessions when the channel changes.
+- Schema 1 remains compatible with deployed servers. The optional `context.env_source` identifies verified AppTransaction results.
+
 ## 0.4.0
 
 - `trackScreen` records `screen.left` when the app enters the background and `screen.viewed` again

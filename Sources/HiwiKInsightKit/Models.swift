@@ -39,6 +39,8 @@ struct QueuedEvent: Codable, Sendable, Equatable {
     var ts: Int64
     var session: String?
     var params: [String: String]
+    /// Disk only. The wire format carries these attributes once per batch.
+    var origin: [String: String]?
 }
 
 struct Batch: Encodable {
@@ -58,7 +60,7 @@ struct Batch: Encodable {
 }
 
 enum HiwiKInsightKitVersion {
-    static let current = "0.4.0"
+    static let current = "0.4.1"
 }
 
 extension Date {
