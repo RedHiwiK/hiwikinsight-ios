@@ -45,7 +45,7 @@ Swift Package Manager：
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/RedHiwiK/hiwikinsight-ios", from: "0.3.0"),
+    .package(url: "https://github.com/RedHiwiK/hiwikinsight-ios", from: "0.4.1"),
 ]
 ```
 
@@ -101,7 +101,7 @@ NavigationStack { SettingsView() }
 - `app.installed`、`app.acquired`、`app.updated`
 - `session.started` / `session.ended`（在后台超过 5 分钟再回来算新会话）
 - 批次公共属性：App 版本与 build、系统与版本、机型、locale、语言、地区、App Store 国家、
-  环境（`production` / `sandbox` / `xcode`）、外观、动态字体档位
+  环境（`production` / `sandbox` / `xcode` / `unknown`）、外观、动态字体档位
 
 所有内置事件及参数见 [PROTOCOL.md](PROTOCOL.md#built-in-sdk-events)。
 
@@ -136,7 +136,8 @@ HiwiKInsight.start(config)
 - 满 50 条、每 30 秒、进入后台时批量发送（每批最多 200 条），请求体使用 raw DEFLATE 压缩。
 - `5xx`、`408`、`429` 和网络错误会保留这批并退避重试（30 秒、2 分钟、10 分钟、1 小时）；
   其余 `4xx` 丢弃这批，避免坏数据卡住队列。
-- Release 包在本机从未拿到过 `AppTransaction` 时，会先暂停发送直到确定环境，避免 TestFlight 数据混入正式数据。
+- Release 包每次启动最多等待 StoreKit 10 秒。验证成功后使用交易环境和首次下载时间。获取失败时可参考当前可读的收据，证据不足就上报 `unknown`，后续会话重试。缓存的正式环境不能单独作为依据。
+- 升级后补发的事件保留原版本、构建号和环境。缺少环境信息的旧队列按 `unknown` 发送。切换渠道会开始新会话，匿名安装 ID 保持不变。
 - `await HiwiKInsight.flush()` 立即发送队列。
 
 ## 环境要求

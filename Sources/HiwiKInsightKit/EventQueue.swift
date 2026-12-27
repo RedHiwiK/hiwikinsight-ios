@@ -38,7 +38,18 @@ final class EventQueue {
     }
 
     func peek(_ max: Int) -> [QueuedEvent] {
-        Array(events.prefix(max))
+        let origin = events.first?.origin
+        return Array(events.prefix(max).prefix { $0.origin == origin })
+    }
+
+    func resolvePendingOrigin(_ origin: [String: String], split: (old: String, new: String)? = nil) {
+        var changed = false
+        for i in events.indices where events[i].origin == nil {
+            events[i].origin = origin
+            if let split, events[i].session == split.old { events[i].session = split.new }
+            changed = true
+        }
+        if changed { rewrite() }
     }
 
     /// Removes by id rather than by position: while a batch is in flight the head of the

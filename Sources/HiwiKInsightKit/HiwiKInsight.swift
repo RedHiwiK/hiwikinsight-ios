@@ -40,8 +40,7 @@ public enum HiwiKInsight {
         Task {
             await engine.bootstrap(appVersion: appVersion)
             let at = await DeviceInfo.appTransaction()
-            await engine.resolveEnvironment(at.env)
-            await engine.resolveInstall(originalDownload: at.originalDownload, status: at.status)
+            await engine.resolveTransaction(at)
             if let storefront = await DeviceInfo.storefront() {
                 await engine.updateContext(["storefront": storefront])
             }
@@ -162,12 +161,10 @@ public enum HiwiKInsight {
         let snapshot = box.snapshot
         Task { @MainActor in
             await engine.updateContext(dynamic)
-            let newSession = await engine.didBecomeActive()
-            if newSession, await engine.claimAcquisitionAttempt() {
+            if await engine.activateAndClaimLookup() {
                 Task {
                     let at = await DeviceInfo.appTransaction()
-                    await engine.resolveEnvironment(at.env)
-                    await engine.resolveAcquisition(originalDownload: at.originalDownload, status: at.status)
+                    await engine.resolveTransaction(at)
                 }
             }
             if let snapshot, await engine.claimDailySnapshot() {

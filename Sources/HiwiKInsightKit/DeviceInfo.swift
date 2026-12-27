@@ -60,7 +60,7 @@ enum DeviceInfo {
     /// (observed failing immediately on first launch on real devices).
     private static func loadAppTransaction() async -> AppTransactionResult {
         var result = await loadAppTransactionOnce()
-        if result.originalDownload == nil, result.status.hasPrefix("error") {
+        if result.status.hasPrefix("error") || result.status.hasPrefix("unverified") {
             try? await Task.sleep(for: .seconds(2))
             let retry = await loadAppTransactionOnce()
             result = retry.originalDownload != nil ? retry : AppTransactionResult(status: result.status + " | retry " + retry.status)
@@ -83,19 +83,19 @@ enum DeviceInfo {
             return AppTransactionResult(status: "error: " + String(describing: error))
         }
         let tx: AppTransaction
-        let status: String
         switch result {
-        case .verified(let t): tx = t; status = "ok"
-        case .unverified(let t, let e): tx = t; status = "unverified: " + String(describing: e)
+        case .verified(let t): tx = t
+        case .unverified(_, let error):
+            return AppTransactionResult(status: "unverified: " + String(describing: error))
         }
         let env: String
         switch tx.environment {
         case .production: env = "production"
         case .sandbox: env = "sandbox"
         case .xcode: env = "xcode"
-        default: env = tx.environment.rawValue.lowercased()
+        default: return AppTransactionResult(status: "unsupported environment")
         }
-        return AppTransactionResult(env: env, originalDownload: tx.originalPurchaseDate, status: status)
+        return AppTransactionResult(env: env, originalDownload: tx.originalPurchaseDate, status: "ok")
     }
 
     static func storefront(timeout: TimeInterval = 10) async -> String? {
@@ -134,9 +134,21 @@ enum DeviceInfo {
         #if targetEnvironment(simulator) || DEBUG
         return "xcode"
         #else
-        if Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" { return "sandbox" }
-        return "production"
+        return receiptEnvironment(at: Bundle.main.appStoreReceiptURL)
         #endif
+    }
+
+    /// The URL may refer to a file StoreKit has not created yet.
+    static func receiptEnvironment(at url: URL?) -> String {
+        guard let url, url.isFileURL,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else {
+            return "unknown"
+        }
+        switch url.lastPathComponent {
+        case "sandboxReceipt": return "sandbox"
+        case "receipt": return "production"
+        default: return "unknown"
+        }
     }
 
     private static func modelIdentifier() -> String {

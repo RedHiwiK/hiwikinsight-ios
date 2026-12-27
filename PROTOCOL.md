@@ -15,7 +15,7 @@ Content-Encoding: deflate        // optional; raw DEFLATE (RFC 1951, i.e. the ou
 ```json
 {
   "schema": 1,
-  "sdk": "0.2.0",
+  "sdk": "0.4.1",
   "app": "pawprint",
   "install_id": "5b0c2f4e-…",
   "sent_at": 1790000000000,
@@ -46,8 +46,9 @@ Content-Encoding: deflate        // optional; raw DEFLATE (RFC 1951, i.e. the ou
 | `app` | App identifier. The server only accepts identifiers on its allow-list (e.g. `pawprint`). |
 | `install_id` | Anonymous install id, lowercase UUID. Changes when the app is deleted and reinstalled. |
 | `sent_at` | Send time (client clock, milliseconds). The server computes clock skew as `received_at - sent_at` and corrects every event `ts`; if the skew exceeds 7 days it uses the receive time instead. |
-| `context` | Attributes shared by the batch, taken at send time. Every field is optional. |
-| `context.env` | `production` / `sandbox` (TestFlight) / `xcode` (debug). Taken from `AppTransaction.environment`; the device remembers the last result and reuses it when AppTransaction is unavailable. A Release build that has never obtained an AppTransaction on this device holds sending until AppTransaction resolves (success or give-up), so TestFlight builds do not fall back to `production`. |
+| `context` | Attributes shared by the batch. Every field is optional. Queued events retain their original version, build and environment across launches. |
+| `context.env` | `production` / `sandbox` (test traffic) / `xcode` (development) / `unknown` (insufficient evidence). Release builds wait for the bounded AppTransaction lookup on each launch. Without a verified result, a readable, nonempty receipt can indicate the channel. A cached production value alone is insufficient. Older servers already store unrecognized values as `unknown`. |
+| `context.env_source` | Optional `app_transaction` when the SDK verified the current AppTransaction. This is a client hint for handling release-list lag, never proof of a purchase. Older servers ignore the field. |
 | `context.storefront` | App Store country (ISO 3166-1 alpha-3); omitted when unavailable. |
 | `context.appearance` | `light` / `dark` |
 | `context.text_size` | Dynamic Type size bucket: `XS` `S` `M` `L` (default) `XL` `XXL` `XXXL` `A11Y` |
@@ -74,10 +75,10 @@ request body at most 256 KB (at most 2 MB after decompression); event names matc
 | Event | Params | Description |
 |---|---|---|
 | `app.installed` | `original_download_ts`, `at_status`, `prior_usage` (all optional) | Sent when the install id is first generated. `original_download_ts` comes from `AppTransaction.originalPurchaseDate` (ms); `at_status` is the outcome of fetching AppTransaction (`ok` / `unverified: …` / `skipped` / `timeout` / `error: …`; a failure is retried once after 2 s); `prior_usage=1` means the app determined this device had used it before (e.g. existing local data). The server uses either of the latter to tell genuinely new users from users who installed the app before the SDK was integrated. |
-| `app.acquired` | `original_download_ts`, `at_status` | If `app.installed` did not carry the original download date (and was not `skipped`), the SDK retries AppTransaction on each new session and sends this once when it succeeds (SDK 0.1.3+). The server uses it to correct the acquisition date. |
+| `app.acquired` | `original_download_ts`, `at_status` | After a missing original download date, the SDK retries on launch and on new sessions and sends this once a verified date is available. A switch from verified sandbox to production also supplies the production acquisition date. The server uses it to correct the acquisition date. Unverified results supply neither the date nor the environment. |
 | `app.updated` | `from`, `to` | App version changed. |
 | `session.started` | `source` | A new session started. `source` is `icon` (default) or the value the app set via `setLaunchSource` (e.g. `widget_today`, `notification_reminder`). |
-| `session.ended` | `duration_s` | Session ended. Emitted on the next launch after the app stayed in the background longer than the session timeout; `ts` is the time the app entered the background. `duration_s` is the accumulated foreground time in seconds. |
+| `session.ended` | `duration_s` | Session ended. Emitted when the session expires or the channel changes. `ts` is the time the app entered the background. `duration_s` is the accumulated foreground time in seconds. |
 | `app.opened` | `source` | The app was opened again from an external entry point (widget, notification) during an ongoing session. |
 | `screen.viewed` | `screen`, `module`, plus the screen's own params | A screen appeared. |
 | `screen.left` | `screen`, `module`, `duration_s` | A screen disappeared; dwell time in seconds. |
